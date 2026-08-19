@@ -1,267 +1,189 @@
-use std::{
-    f32::consts::{PI, TAU},
-    io::{self},
-};
+//! Minimal wgpu renderer: owns every wgpu resource and presents frames
+//! to the window surface.
 
-use indicatif::ProgressBar;
-use lib_rs::{
-    color::{rgba, Color},
-    geometry::{Box, Circle, Quad, Sphere},
-    linear_algebra::{
-        vector::{dot, vec3},
-        Transform, Vector3,
-    },
-    ray::{HitRecord, Hitable, Ray},
-};
-use rand::{Rng, SeedableRng};
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-use crate::{camera::Camera, scene::Scene};
+use winit::{dpi::PhysicalSize, window::Window};
 
-pub fn random_vec3(rng: &mut impl Rng) -> Vector3 {
-    vec3(
-        rng.random_range(-1.0..=1.0),
-        rng.random_range(-1.0..=1.0),
-        rng.random_range(-1.0..=1.0),
-    )
-}
-pub fn random_vec3_on_unit_sphere(rng: &mut impl Rng) -> Vector3 {
-    let theta = rng.random_range(0.0..=TAU);
-    let phi = rng.random_range(0.0..PI);
-    let sin_phi = phi.sin();
-
-    vec3(sin_phi * theta.cos(), sin_phi * theta.sin(), phi.cos())
+/// A minimal wgpu renderer.
+///
+/// Owns all wgpu resources needed to present to the window's surface
+/// (surface, device, queue, swapchain config and render pipeline) and
+/// exposes [`draw`](Renderer::draw), [`clear`](Renderer::clear) and
+/// [`resize`](Renderer::resize) to be driven from the event loop.
+///
+/// The pipeline currently just draws a fullscreen triangle with a
+/// placeholder gradient; swap `shader.wgsl` (or the pipeline) with the
+/// real raytracing pass when ready.
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    clear_color: wgpu::Color,
 }
 
-// pub fn random_vec3_in_unit_sphere(rng:&mut rand::rngs::ThreadRng)->Vector3{
-//    loop {
-//         let p = random_vec3(rng);
-//         if p.length_squared() < 1.0{
-//             return p;
+impl Renderer {
+    /// Initialize wgpu (instance, surface, adapter, device) and build the
+    /// pipeline for the given window. Panics if no compatible GPU is found.
+    pub fn new(window: Arc<Window>) -> Self {
+        let size = window.inner_size();
 
-//         }
-//     }
-// }
-pub fn _random_vec3_min_max(rng: &mut impl Rng, min: f32, max: f32) -> Vector3 {
-    vec3(
-        rng.random_range(min..max),
-        rng.random_range(min..max),
-        rng.random_range(min..max),
-    )
-}
-pub fn _random_vec3_on_semisphere(rng: &mut impl Rng, normal: Vector3) -> Vector3 {
-    let dir = random_vec3(rng).normalize();
-    if dot(dir, normal) >= 0.0 {
-        dir
-    } else {
-        -dir
-    }
-}
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = instance
+            .create_surface(window)
+            .expect("failed to create surface");
 
-pub struct Renderer<'a> {
-    camera: &'a Camera,
-    scene: &'a Scene,
-    samples: u32,
-    background: Color,
-}
-impl<'a> Renderer<'a> {
-    pub fn new(camera: &'a Camera, scene: &'a Scene, samples: u32) -> Self {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .expect("failed to find an adapter");
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("renderer device"),
+            ..Default::default()
+        }))
+        .expect("failed to create device");
+
+        let config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .expect("surface is not supported by this adapter");
+        surface.configure(&device, &config);
+
+        let pipeline = Self::create_pipeline(&device, config.format);
+
         Self {
-            camera,
-            scene,
-            samples,
-            background: Color::BLACK,
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            clear_color: wgpu::Color {
+                r: 0.1,
+                g: 0.15,
+                b: 0.25,
+                a: 1.0,
+            },
         }
     }
-    pub fn ray_color(&self, ray: Ray, max_depth: u32, rng: &mut impl Rng) -> Color {
-        if max_depth == 0 {
-            return self.background;
-        }
-        if let Some((record, material)) = self.scene.ray_cast(ray) {
-            const DEBUG_NORMAL: bool = false;
-            let mut color = if DEBUG_NORMAL {
-                let n = record.normal;
-                rgba(n.x, n.y, n.z, 1.0)
-            } else {
-                // color from scatter
-                let (scatter, ray_out, attenuation) = material.scatter(&ray, &record, rng);
-                // color from emmision
-                let emmision_color = material.emit();
-                // let n = record.normal;
-                // rgba(n.x+1.0,n.y+1.0,n.z+1.0,2.0)*0.5
-                let p = (0.299 * attenuation.r + 0.587 * attenuation.g + 0.114 * attenuation.b)
-                    .clamp(0.1, 1.0);
-                if rng.random::<f32>() > p {
-                    return self.background;
-                }
-                let scatter_color = if scatter {
-                    self.ray_color(ray_out, max_depth - 1, rng) * attenuation / p
-                } else {
-                    self.background
-                };
-                scatter_color + emmision_color
-            };
 
-            color.a = 1.0;
-            color
-        } else {
-            self.background
-        }
+    /// Build the render pipeline for the given surface format.
+    fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("renderer pipeline"),
+            // No bind groups yet, so the default empty layout is fine.
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
     }
-    pub fn render(&self) -> Vec<Color> {
-        let pixels_count = (self.camera.frame_size().0 * self.camera.frame_size().1) as usize;
-        let bar = ProgressBar::new(pixels_count as u64);
-        use rayon::prelude::*;
-        let mut positions = Vec::with_capacity(pixels_count);
-        for j in 0..self.camera.frame_size().1 {
-            for i in 0..self.camera.frame_size().0 {
-                positions.push((i, j));
-            }
-        }
-        let pixels = positions
-            .into_par_iter()
-            .map(|(i, j)| {
-                let mut rng = rand::rngs::SmallRng::from_os_rng();
 
-                let accu_color: Color = (0..self.samples)
-                    .map(|_| {
-                        let ray = self.camera.get_ray_at(i, j, &mut rng);
-                        self.ray_color(ray, 10, &mut rng)
-                    })
-                    .sum::<Color>()
-                    / self.samples as f32;
-                bar.inc(1);
-                accu_color
-            })
-            .collect();
-
-        bar.finish();
-
-        pixels
+    /// Current framebuffer size in physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
     }
-    pub fn write(&self, pixels: &Vec<Color>, mut writer: impl io::Write + io::Seek) {
-        let mut buffer: Vec<u8> = Vec::with_capacity(pixels.len() * 4);
-        for c in pixels {
-            buffer.extend_from_slice(&c.linear_to_srgb(2.2).as_rgba8_bytes());
-        }
-        // let mut writer = BufWriter::new(File::create("output.png").unwrap());
-        image::write_buffer_with_format(
-            &mut writer,
-            &buffer,
-            self.camera.frame_size().0,
-            self.camera.frame_size().1,
-            image::ColorType::Rgba8,
-            image::ImageFormat::Png,
-        )
-        .unwrap();
+
+    /// Reconfigure the surface for a new window size. Call this whenever
+    /// the window is resized.
+    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        self.surface.configure(&self.device, &self.config);
     }
-}
 
-fn reflectance(cosine: f32, ref_idx: f32) -> f32 {
-    // Use Schlick's approximation for reflectance.
-    let r0 = (1. - ref_idx) / (1. + ref_idx);
-    let r0 = r0 * r0;
-    r0 + (1. - r0) * (1. - cosine).powf(5.0)
-}
+    /// The color the framebuffer is cleared to on each frame.
+    pub fn clear_color(&self) -> wgpu::Color {
+        self.clear_color
+    }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug)]
-#[serde(tag = "type")]
-pub enum MaterialKind {
-    Lambertian,
-    Metal { fuzz: f32 },
-    Dielectric { fraction_rate: f32 },
-    DiffuseLight,
-}
-impl MaterialKind {
-    pub fn scatter(&self, ray_in: &Ray, hit_record: &HitRecord, rng: &mut impl Rng) -> (bool, Ray) {
-        let (scattered, dir) = match self {
-            MaterialKind::Lambertian => (
-                true,
-                (hit_record.normal + random_vec3_on_unit_sphere(rng)).normalize(),
-            ),
-            MaterialKind::Metal { fuzz } => {
-                let reflected = ray_in.direction.reflect(hit_record.normal).normalize();
-                let dir = (reflected + *fuzz * random_vec3(rng)).normalize();
-                let scattered = dot(dir, hit_record.normal) > 0.0;
-                (scattered, dir)
-            }
-            MaterialKind::Dielectric { fraction_rate } => {
-                let refraction_ratio = if hit_record.front_face {
-                    1.0 / fraction_rate
-                } else {
-                    *fraction_rate
-                };
-                let cos_theta = dot(-ray_in.direction, hit_record.normal).min(1.0);
-                let sin_theta = (1.0 - cos_theta * cos_theta).sqrt();
-                let direction = if refraction_ratio * sin_theta > 1.0
-                    || reflectance(cos_theta, refraction_ratio) > rng.random()
-                {
-                    ray_in.direction.reflect(hit_record.normal)
-                } else {
-                    ray_in
-                        .direction
-                        .refract(hit_record.normal, refraction_ratio)
-                };
+    /// Clear the framebuffer to `color` and present it.
+    pub fn clear(&mut self, color: wgpu::Color) {
+        self.clear_color = color;
+        self.present(false);
+    }
 
-                (true, direction.normalize())
-            }
-            MaterialKind::DiffuseLight => (false, ray_in.direction),
+    /// Render one frame and present it to the window.
+    pub fn draw(&mut self) {
+        self.present(true);
+    }
+
+    /// The wgpu device, e.g. to create additional GPU resources.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// The wgpu queue, e.g. to upload data to the GPU.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Acquire a swapchain texture, record the render pass and present.
+    fn present(&mut self, draw_triangle: bool) {
+        let texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            // Minimized/occluded/outdated/lost: skip this frame, the event
+            // loop will trigger a redraw once the surface is usable again.
+            _ => return,
         };
-        (scattered, Ray::new(hit_record.point, dir))
-    }
-    pub fn emit(&self, color: Color) -> Color {
-        match self {
-            MaterialKind::DiffuseLight => color,
-            _ => rgba(0.0, 0.0, 0.0, 1.0),
-        }
-    }
-}
-#[derive(Clone, Copy, Deserialize, Serialize, Debug)]
-pub struct Material {
-    pub kind: MaterialKind,
-    pub color: Color,
-}
-impl Material {
-    pub fn scatter(
-        &self,
-        ray_in: &Ray,
-        hit_record: &HitRecord,
-        rng: &mut impl Rng,
-    ) -> (bool, Ray, Color) {
-        let (scatter, mut ray_out) = self.kind.scatter(ray_in, hit_record, rng);
-        let ray_out_dir = ray_out.direction;
-        let epsilon = 1e-8;
-        if ray_out_dir.x.abs() < epsilon
-            && ray_out_dir.y.abs() < epsilon
-            && ray_out_dir.z.abs() < epsilon
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("renderer command encoder"),
+            });
         {
-            ray_out.direction = hit_record.normal;
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("renderer render pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(self.clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if draw_triangle {
+                render_pass.set_pipeline(&self.pipeline);
+                render_pass.draw(0..3, 0..1);
+            }
         }
-        (scatter, ray_out, self.color)
-    }
-    pub fn emit(&self) -> Color {
-        self.kind.emit(self.color)
-    }
-}
-#[derive(Serialize, Deserialize, Debug)]
-pub enum Geometry {
-    Sphere(Sphere),
-    Quad(Quad),
-    Box(Box),
-    Circle(Circle),
-}
-impl Geometry {
-    pub fn hit(
-        &self,
-        ray: Ray,
-        range: std::ops::Range<f32>,
-        transform: Option<Transform>,
-    ) -> Option<HitRecord> {
-        match self {
-            Geometry::Sphere(sphere) => ray.hit(sphere, range, transform),
-            Geometry::Quad(quad) => ray.hit(quad, range, transform),
-            Geometry::Box(b) => ray.hit(b, range, transform),
-            Geometry::Circle(circle) => ray.hit(circle, range, transform),
-        }
+
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(texture);
     }
 }
