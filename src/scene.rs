@@ -1,10 +1,10 @@
+use crate::primitive::{Geometry, Material};
 use lib_rs::{
     geometry::Bvh,
     linear_algebra::Transform,
     ray::{HitRecord, Ray},
 };
-
-use crate::renderer::{Geometry, Material};
+use serde::{self, Deserialize, Serialize};
 
 pub struct Scene {
     /// entity defined as geometry,material,and rotation_y(will be transform in the future)

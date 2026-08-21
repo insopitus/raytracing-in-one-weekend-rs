@@ -21,6 +21,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
     clear_color: wgpu::Color,
 }
 
@@ -30,20 +32,27 @@ impl Renderer {
     pub fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
 
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        // The Intel Vulkan driver (igvk64.dll) crashes with an access violation
+        // on this machine; default to DX12 on Windows. WGPU_BACKEND env var
+        // still overrides this.
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            instance_desc.backends = wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(instance_desc);
         let surface = instance
             .create_surface(window)
             .expect("failed to create surface");
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::default(),
+            power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
         .expect("failed to find an adapter");
-
+        println!("{:?}", &adapter.get_info());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("renderer device"),
             ..Default::default()
@@ -55,7 +64,9 @@ impl Renderer {
             .expect("surface is not supported by this adapter");
         surface.configure(&device, &config);
 
-        let pipeline = Self::create_pipeline(&device, config.format);
+        let (uniform_buffer, bind_group, pipeline_layout) =
+            Self::create_scene_bind_group(&device, size);
+        let pipeline = Self::create_pipeline(&device, config.format, &pipeline_layout);
 
         Self {
             surface,
@@ -63,6 +74,8 @@ impl Renderer {
             queue,
             config,
             pipeline,
+            uniform_buffer,
+            bind_group,
             clear_color: wgpu::Color {
                 r: 0.1,
                 g: 0.15,
@@ -73,12 +86,18 @@ impl Renderer {
     }
 
     /// Build the render pipeline for the given surface format.
-    fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+    fn create_pipeline(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layout: &wgpu::PipelineLayout,
+    ) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("renderer shader"),
+            source: wgpu::ShaderSource::Wgsl(load_shader_source()),
+        });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("renderer pipeline"),
-            // No bind groups yet, so the default empty layout is fine.
-            layout: None,
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -114,6 +133,8 @@ impl Renderer {
         self.config.width = size.width.max(1);
         self.config.height = size.height.max(1);
         self.surface.configure(&self.device, &self.config);
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, &Self::resolution_bytes(size));
     }
 
     /// The color the framebuffer is cleared to on each frame.
@@ -140,6 +161,65 @@ impl Renderer {
     /// The wgpu queue, e.g. to upload data to the GPU.
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Create the uniform buffer and bind group that feed per-frame data
+    /// (currently just the framebuffer resolution) to the shader.
+    fn create_scene_bind_group(
+        device: &wgpu::Device,
+        size: PhysicalSize<u32>,
+    ) -> (wgpu::Buffer, wgpu::BindGroup, wgpu::PipelineLayout) {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene bind group layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            }],
+        });
+
+        let uniform_buffer = Self::create_resolution_buffer(device, size);
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene bind group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        (uniform_buffer, bind_group, pipeline_layout)
+    }
+
+    fn create_resolution_buffer(device: &wgpu::Device, size: PhysicalSize<u32>) -> wgpu::Buffer {
+        use wgpu::util::DeviceExt;
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("resolution uniform"),
+            contents: &Self::resolution_bytes(size),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+
+    fn resolution_bytes(size: PhysicalSize<u32>) -> [u8; 16] {
+        let w = size.width.max(1) as f32;
+        let h = size.height.max(1) as f32;
+        [w.to_bits(), h.to_bits(), 0, 0]
+            .map(u32::to_le_bytes)
+            .concat()
+            .try_into()
+            .expect("4 x u32 = 16 bytes")
     }
 
     /// Acquire a swapchain texture, record the render pass and present.
@@ -179,6 +259,7 @@ impl Renderer {
             });
             if draw_triangle {
                 render_pass.set_pipeline(&self.pipeline);
+                render_pass.set_bind_group(0, &self.bind_group, &[]);
                 render_pass.draw(0..3, 0..1);
             }
         }
@@ -186,4 +267,15 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         self.queue.present(texture);
     }
+}
+#[cfg(debug_assertions)]
+fn load_shader_source() -> std::borrow::Cow<'static, str> {
+    std::fs::read_to_string("src/shader.wgsl")
+        .expect("shader file")
+        .into()
+}
+
+#[cfg(not(debug_assertions))]
+fn load_shader_source() -> std::borrow::Cow<'static, str> {
+    include_str!("./shader.wgsl").into()
 }

@@ -164,14 +164,6 @@ fn reflectance(cosine: f32, ref_idx: f32) -> f32 {
     r0 + (1. - r0) * (1. - cosine).powf(5.0)
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug)]
-#[serde(tag = "type")]
-pub enum MaterialKind {
-    Lambertian,
-    Metal { fuzz: f32 },
-    Dielectric { fraction_rate: f32 },
-    DiffuseLight,
-}
 impl MaterialKind {
     pub fn scatter(&self, ray_in: &Ray, hit_record: &HitRecord, rng: &mut impl Rng) -> (bool, Ray) {
         let (scattered, dir) = match self {
@@ -262,6 +254,82 @@ impl Geometry {
             Geometry::Quad(quad) => ray.hit(quad, range, transform),
             Geometry::Box(b) => ray.hit(b, range, transform),
             Geometry::Circle(circle) => ray.hit(circle, range, transform),
+        }
+    }
+    pub fn to_type_id(&self) -> u32 {
+        match self {
+            Geometry::Sphere(_) => 0,
+            Geometry::Quad(_) => 1,
+            Geometry::Box(_) => 2,
+            Geometry::Circle(_) => 3,
+        }
+    }
+    pub fn to_primitive_buffer(&self) -> [f32; 16] {
+        match self {
+            Geometry::Sphere(s) => [
+                s.center.x, s.center.y, s.center.z, s.radius, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            Geometry::Quad(q) => [
+                q.q.x, q.q.y, q.q.z, q.u.x, q.u.y, q.u.z, q.v.x, q.v.y, q.v.z, q.n.x, q.n.y, q.n.z,
+                q.d, q.w.x, q.w.y, q.w.z,
+            ],
+            Geometry::Box(b) => [
+                b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+            ],
+            Geometry::Circle(c) => [
+                c.center.x, c.center.y, c.center.z, c.radius, c.normal.x, c.normal.y, c.normal.z,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+        }
+    }
+}
+#[repr(C)]
+/// A GPU data structure to present a primitive (geometry + material)
+pub struct Primitive {
+    geo_type: u32,
+    mat_type: u32,
+    _padding: [u32; 2],
+    geo_data: [f32; 16],
+    /// the first 3 f32 are the color, the last depends on the material type
+    mat_data: [f32; 4],
+}
+#[derive(Clone, Copy, Deserialize, Serialize, Debug)]
+#[serde(tag = "type")]
+pub enum MaterialKind {
+    Lambertian,
+    Metal { fuzz: f32 },
+    Dielectric { fraction_rate: f32 },
+    DiffuseLight,
+}
+impl Material {
+    pub fn to_type_id(&self) -> u32 {
+        match self.kind {
+            MaterialKind::Lambertian => 0,
+            MaterialKind::Metal { .. } => 1,
+            MaterialKind::Dielectric { .. } => 2,
+            MaterialKind::DiffuseLight => 3,
+        }
+    }
+    pub fn to_primitive_buffer(&self) -> [f32; 4] {
+        let extra = match self.kind {
+            MaterialKind::Metal { fuzz } => fuzz,
+            MaterialKind::Dielectric { fraction_rate } => fraction_rate,
+            MaterialKind::DiffuseLight | MaterialKind::Lambertian => 0.0,
+        };
+        [self.color.r, self.color.g, self.color.b, extra]
+    }
+}
+
+impl Primitive {
+    pub fn from_mesh(geo: &Geometry, mat: &Material) -> Self {
+        Self {
+            geo_type: geo.to_type_id(),
+            mat_type: mat.to_type_id(),
+            _padding: [0; 2],
+            geo_data: geo.to_primitive_buffer(),
+            mat_data: mat.to_primitive_buffer(),
         }
     }
 }

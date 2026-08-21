@@ -4,17 +4,18 @@ use winit::{event::WindowEvent, window::Window};
 
 use crate::renderer::Renderer;
 
+pub struct States {
+    window: Arc<Window>,
+    renderer: Renderer,
+}
+
 pub struct App {
-    window: Option<Arc<Window>>,
-    renderer: Option<Renderer>,
+    states: Option<States>,
 }
 
 impl App {
     pub fn new() -> Self {
-        Self {
-            window: None,
-            renderer: None,
-        }
+        Self { states: None }
     }
 }
 impl winit::application::ApplicationHandler<()> for App {
@@ -41,35 +42,33 @@ impl winit::application::ApplicationHandler<()> for App {
             });
         }
         let renderer = Renderer::new(window.clone());
-        self.window = Some(window.clone());
-        self.renderer = Some(renderer);
+        self.states = Some(States {
+            window: window.clone(),
+            renderer,
+        });
         window.request_redraw();
     }
     fn window_event(
         &mut self,
         event_loop: &winit::event_loop::ActiveEventLoop,
-        window_id: winit::window::WindowId,
+        _window_id: winit::window::WindowId,
         event: winit::event::WindowEvent,
     ) {
-        match event {
-            WindowEvent::CloseRequested => {
-                event_loop.exit();
-            }
-            WindowEvent::Resized(size) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(size);
+        if let Some(states) = &mut self.states {
+            let window = &states.window;
+            let renderer = &mut states.renderer;
+            match event {
+                WindowEvent::CloseRequested => {
+                    event_loop.exit();
                 }
-                if let Some(window) = &self.window {
+                WindowEvent::Resized(size) => {
+                    renderer.resize(size);
                     window.request_redraw();
                 }
-            }
-            WindowEvent::RedrawRequested => {
-                if let Some(renderer) = &mut self.renderer {
+                WindowEvent::RedrawRequested => {
                     renderer.draw();
                 }
-            }
-            _ => {
-                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                _ => {}
             }
         }
     }

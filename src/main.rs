@@ -8,8 +8,9 @@ use crate::{app::App, camera::Camera};
 
 mod app;
 mod camera;
+mod primitive;
 mod renderer;
-// mod scene;
+mod scene;
 // #[derive(Deserialize)]
 // struct CameraConfig {
 //     position: [f32; 3],
