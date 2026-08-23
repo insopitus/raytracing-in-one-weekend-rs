@@ -1,7 +1,7 @@
 //! Minimal wgpu renderer: owns every wgpu resource and presents frames
 //! to the window surface.
 
-use std::sync::Arc;
+use std::{println, sync::Arc};
 
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -66,8 +66,9 @@ impl Renderer {
 
         let (uniform_buffer, bind_group, pipeline_layout) =
             Self::create_scene_bind_group(&device, size);
+        let time = std::time::Instant::now();
         let pipeline = Self::create_pipeline(&device, config.format, &pipeline_layout);
-
+        println!("Compiling shader took {:?}", time.elapsed());
         Self {
             surface,
             device,
@@ -134,7 +135,7 @@ impl Renderer {
         self.config.height = size.height.max(1);
         self.surface.configure(&self.device, &self.config);
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, &Self::resolution_bytes(size));
+            .write_buffer(&self.uniform_buffer, 0, &Self::uniform_bytes(size));
     }
 
     /// The color the framebuffer is cleared to on each frame.
@@ -177,13 +178,13 @@ impl Renderer {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
+                    min_binding_size: wgpu::BufferSize::new((size_of::<Uniforms>() as u64).into()),
                 },
                 count: None,
             }],
         });
 
-        let uniform_buffer = Self::create_resolution_buffer(device, size);
+        let uniform_buffer = Self::create_uniform_buffer(device, size);
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene bind group"),
@@ -203,23 +204,27 @@ impl Renderer {
         (uniform_buffer, bind_group, pipeline_layout)
     }
 
-    fn create_resolution_buffer(device: &wgpu::Device, size: PhysicalSize<u32>) -> wgpu::Buffer {
+    fn create_uniform_buffer(device: &wgpu::Device, size: PhysicalSize<u32>) -> wgpu::Buffer {
         use wgpu::util::DeviceExt;
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("resolution uniform"),
-            contents: &Self::resolution_bytes(size),
+            contents: &Self::uniform_bytes(size),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         })
     }
 
-    fn resolution_bytes(size: PhysicalSize<u32>) -> [u8; 16] {
+    fn uniform_bytes(size: PhysicalSize<u32>) -> [u8; 32] {
         let w = size.width.max(1) as f32;
         let h = size.height.max(1) as f32;
-        [w.to_bits(), h.to_bits(), 0, 0]
-            .map(u32::to_le_bytes)
-            .concat()
-            .try_into()
-            .expect("4 x u32 = 16 bytes")
+        let uniform = Uniforms {
+            resolution: [w, h, 0.0, 0.0],
+            sample_count: std::env::var("SAMPLE_COUNT")
+                .unwrap_or("".to_string())
+                .parse()
+                .unwrap_or(256),
+            padding: [0, 0, 0],
+        };
+        bytemuck::cast(uniform)
     }
 
     /// Acquire a swapchain texture, record the render pass and present.
@@ -268,14 +273,22 @@ impl Renderer {
         self.queue.present(texture);
     }
 }
-#[cfg(debug_assertions)]
+
+#[repr(C)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy)]
+pub struct Uniforms {
+    pub resolution: [f32; 4],
+    pub sample_count: u32,
+    pub padding: [u32; 3],
+}
+// #[cfg(debug_assertions)]
 fn load_shader_source() -> std::borrow::Cow<'static, str> {
     std::fs::read_to_string("src/shader.wgsl")
         .expect("shader file")
         .into()
 }
 
-#[cfg(not(debug_assertions))]
-fn load_shader_source() -> std::borrow::Cow<'static, str> {
-    include_str!("./shader.wgsl").into()
-}
+// #[cfg(not(debug_assertions))]
+// fn load_shader_source() -> std::borrow::Cow<'static, str> {
+//     include_str!("./shader.wgsl").into()
+// }

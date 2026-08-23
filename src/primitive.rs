@@ -264,26 +264,26 @@ impl Geometry {
             Geometry::Circle(_) => 3,
         }
     }
-    pub fn to_primitive_buffer(&self) -> [f32; 16] {
-        match self {
-            Geometry::Sphere(s) => [
-                s.center.x, s.center.y, s.center.z, s.radius, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0, 0.0,
-            ],
-            Geometry::Quad(q) => [
-                q.q.x, q.q.y, q.q.z, q.u.x, q.u.y, q.u.z, q.v.x, q.v.y, q.v.z, q.n.x, q.n.y, q.n.z,
-                q.d, q.w.x, q.w.y, q.w.z,
-            ],
-            Geometry::Box(b) => [
-                b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-            ],
-            Geometry::Circle(c) => [
-                c.center.x, c.center.y, c.center.z, c.radius, c.normal.x, c.normal.y, c.normal.z,
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            ],
-        }
-    }
+    // pub fn to_primitive_buffer(&self) -> [f32; 16] {
+    //     match self {
+    //         Geometry::Sphere(s) => [
+    //             s.center.x, s.center.y, s.center.z, s.radius, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    //             0.0, 0.0, 0.0, 0.0, 0.0,
+    //         ],
+    //         Geometry::Quad(q) => [
+    //             q.q.x, q.q.y, q.q.z, q.u.x, q.u.y, q.u.z, q.v.x, q.v.y, q.v.z, q.n.x, q.n.y, q.n.z,
+    //             q.d, q.w.x, q.w.y, q.w.z,
+    //         ],
+    //         Geometry::Box(b) => [
+    //             b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    //             0.0, 0.0, 0.0, 0.0,
+    //         ],
+    //         Geometry::Circle(c) => [
+    //             c.center.x, c.center.y, c.center.z, c.radius, c.normal.x, c.normal.y, c.normal.z,
+    //             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    //         ],
+    //     }
+    // }
 }
 #[repr(C)]
 /// A GPU data structure to present a primitive (geometry + material)
@@ -322,14 +322,14 @@ impl Material {
     }
 }
 
-impl Primitive {
-    pub fn from_mesh(geo: &Geometry, mat: &Material) -> Self {
-        Self {
-            geo_type: geo.to_type_id(),
-            mat_type: mat.to_type_id(),
-            _padding: [0; 2],
-            geo_data: geo.to_primitive_buffer(),
-            mat_data: mat.to_primitive_buffer(),
-        }
-    }
-}
+// impl Primitive {
+//     pub fn from_mesh(geo: &Geometry, mat: &Material) -> Self {
+//         Self {
+//             geo_type: geo.to_type_id(),
+//             mat_type: mat.to_type_id(),
+//             _padding: [0; 2],
+//             geo_data: geo.to_primitive_buffer(),
+//             mat_data: mat.to_primitive_buffer(),
+//         }
+//     }
+// }
